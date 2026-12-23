@@ -104,13 +104,26 @@ class ImagePreviewer
             return $this->model->getRootPath();
         }
 
-        $storage = $this->model->getStorage();
-        $storageKey = $this->model->getPreviewStorageKey($this->width, $this->webp);
+        $productStorage = $this->model->getProductReadStorage();
+        $storage = $productStorage ?? $this->model->getStorage();
+        $filename = $productStorage !== null ? $this->model->productImageFilename() : $this->model->filename;
+        $keys = $productStorage !== null
+            ? $this->model->productPreviewKeys($storage, $this->width, $this->webp)
+            : $this->model->getPreviewStorageKeys($this->width, $this->webp);
+        $storageKey = $keys[0];
 
-        foreach ($this->model->getPreviewStorageKeys($this->width, $this->webp) as $candidateKey) {
+        foreach ($keys as $candidateKey) {
             if ($storage->has($candidateKey)) {
                 return $storage->publicUrl($candidateKey)
-                    ?? $this->model->getStoragePreviewPathForKey($candidateKey);
+                    ?? $this->model->getStoragePreviewPath($this->width, $this->webp);
+            }
+        }
+        if ($productStorage !== null) {
+            $legacy = Yii::$app->getModule('files')->getStorage();
+            $legacyKey = $legacy->previewKey(basename($filename), (string)$this->model->content_type, $this->width, $this->webp);
+            if ($legacy->has($legacyKey)) {
+                return $legacy->publicUrl($legacyKey)
+                    ?? $this->model->getStoragePreviewPath($this->width, $this->webp);
             }
         }
 
@@ -145,7 +158,7 @@ class ImagePreviewer
                     $image, $temporaryPath, $this->width, $this->webp,
                     $this->model->content_type,
                     $this->model->shouldApplyPreviewWatermark($this->width, $image->getWidth()),
-                    $this->model->filename, $this->model->getWatermarkPath()
+                    $filename, $this->model->getWatermarkPath()
                 );
                 return $storage->publicUrl($storageKey)
                     ?? $this->model->getStoragePreviewPath($this->width, $this->webp);

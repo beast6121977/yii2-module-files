@@ -43,6 +43,10 @@ class File extends ActiveRecord
 {
     const DIRECTORY_SEPARATOR = "/";
     private const WATERMARK_SIGNATURE_VERSION = 'v2';
+    private ?StorageInterface $resolvedProductStorage = null;
+    private ?string $resolvedProductStorageKey = null;
+    private bool $productStorageSelected = false;
+    private bool $deferStorageDeletion = false;
 
 
     #[\Override]
@@ -267,6 +271,12 @@ class File extends ActiveRecord
     public function getRootPath()
     {
         if ($this->usesMinioStorage()) {
+            $productStorage = $this->getProductReadStorage();
+            if ($productStorage !== null) {
+                return $this->getMaterializedStoragePath(
+                    $productStorage->originalKey($this->productImageFilename(), $this->content_type), true, $productStorage, true
+                );
+            }
             return $this->getMaterializedStoragePath($this->getOriginalStorageKey());
         }
 
@@ -286,38 +296,113 @@ class File extends ActiveRecord
 
     public function getStorage(): StorageInterface
     {
-        return Yii::$app->getModule('files')->getStorage();
+        $module = Yii::$app->getModule('files');
+        if (!$this->isProductImage()) {
+            $this->resolvedProductStorage = null;
+            $this->resolvedProductStorageKey = null;
+            $this->productStorageSelected = false;
+            return $module->getStorage();
+        }
+        $identity = (string)$this->filename . ':' . (string)$this->content_type;
+        $productStorage = $this->getProductReadStorage();
+        $this->productStorageSelected = $productStorage !== null;
+        $this->resolvedProductStorage = $productStorage ?? $module->getStorage();
+        $this->resolvedProductStorageKey = $identity;
+        return $this->resolvedProductStorage;
+    }
+
+    private function storageForKey(): StorageInterface
+    {
+        $identity = (string)$this->filename . ':' . (string)$this->content_type;
+        if ($this->isProductImage() && $this->resolvedProductStorage !== null && $this->resolvedProductStorageKey === $identity) {
+            return $this->resolvedProductStorage;
+        }
+        return $this->getStorage();
+    }
+
+    private function isProductImage(): bool
+    {
+        return $this->class === 'modules\\products\\common\\models\\Products' && $this->field === 'image';
+    }
+
+    public function productImageFilename(): string
+    {
+        $filename = ltrim(str_replace('\\', '/', (string)$this->filename), '/');
+        if (str_starts_with($filename, 'import_files/')) {
+            $filename = substr($filename, strlen('import_files/'));
+        }
+        return '/' . $filename;
+    }
+
+    public function getProductReadStorage(): ?StorageInterface
+    {
+        if (!$this->isProductImage()) {
+            return null;
+        }
+        $module = Yii::$app->getModule('files');
+        if (!$module instanceof \modules\files\Module) {
+            throw new \yii\base\InvalidConfigException('Files module is not configured.');
+        }
+        $storage = $module->getProductStorage();
+        return $storage->has($storage->originalKey($this->productImageFilename(), (string)$this->content_type))
+            ? $storage : null;
+    }
+
+    /** @return list<string> */
+    public function productPreviewKeys(StorageInterface $storage, int $width, bool $webp): array
+    {
+        if ($storage instanceof \modules\files\storage\MinioStorage) {
+            return $storage->previewKeysForRecord($this->productImageFilename(), (string)$this->content_type, $width, $webp, (string)$this->hash);
+        }
+        return [$storage->previewKey($this->productImageFilename(), (string)$this->content_type, $width, $webp)];
     }
 
     public function getOriginalStorageKey(): string
     {
-        return $this->getStorage()->originalKey($this->filename, $this->content_type);
+        $storage = $this->storageForKey();
+        $filename = $this->productStorageSelected ? $this->productImageFilename() : $this->filename;
+        return $storage->originalKey($filename, $this->content_type);
     }
 
     public function getPreviewStorageKey(int $width, bool $webp): string
     {
-        $storage = $this->getStorage();
+        $storage = $this->storageForKey();
+        $filename = $this->productStorageSelected ? $this->productImageFilename() : $this->filename;
         if ($storage instanceof \modules\files\storage\MinioStorage) {
-            return $storage->previewKeysForRecord($this->filename, $this->content_type, $width, $webp, (string)$this->hash)[0];
+            return $storage->previewKeysForRecord($filename, $this->content_type, $width, $webp, (string)$this->hash)[0];
         }
-        return $storage->previewKey($this->filename, $this->content_type, $width, $webp);
+        return $storage->previewKey($filename, $this->content_type, $width, $webp);
     }
 
     /** @return list<string> Preferred preview key followed by legacy alternatives. */
     public function getPreviewStorageKeys(int $width, bool $webp): array
     {
-        $storage = $this->getStorage();
+        $storage = $this->storageForKey();
+        $filename = $this->productStorageSelected ? $this->productImageFilename() : $this->filename;
         if ($storage instanceof \modules\files\storage\MinioStorage) {
             return $storage->previewKeysForRecord(
-                $this->filename, $this->content_type, $width, $webp, (string)$this->hash
+                $filename, $this->content_type, $width, $webp, (string)$this->hash
             );
         }
 
-        return [$storage->previewKey($this->filename, $this->content_type, $width, $webp)];
+        return [$storage->previewKey($filename, $this->content_type, $width, $webp)];
     }
 
     public function getStoragePreviewPath(int $width, bool $webp): string
     {
+        $storage = $this->getProductReadStorage();
+        if ($storage !== null) {
+            foreach ($this->productPreviewKeys($storage, $width, $webp) as $key) {
+                if ($storage->has($key)) {
+                    return $this->getMaterializedStoragePath($key, false, $storage, true);
+                }
+            }
+            $legacy = Yii::$app->getModule('files')->getStorage();
+            $key = $legacy->previewKey(basename($this->productImageFilename()), (string)$this->content_type, $width, $webp);
+            if ($legacy->has($key)) {
+                return $this->getMaterializedStoragePath($key, false, $legacy);
+            }
+        }
         return $this->getStoragePreviewPathForKey($this->getPreviewStorageKey($width, $webp));
     }
 
@@ -335,6 +420,13 @@ class File extends ActiveRecord
     public function getHref()
     {
         if ($this->usesMinioStorage()) {
+            $productStorage = $this->getProductReadStorage();
+            if ($productStorage !== null) {
+                $url = $productStorage->publicUrl($productStorage->originalKey($this->productImageFilename(), (string)$this->content_type));
+                if ($url !== null) {
+                    return $url;
+                }
+            }
             $publicUrl = $this->getStorage()->publicUrl($this->getOriginalStorageKey());
             if ($publicUrl !== null) {
                 return $publicUrl;
@@ -347,6 +439,19 @@ class File extends ActiveRecord
     public function getHrefPreview(int $width, bool $webp = false)
     {
         if ($this->usesMinioStorage()) {
+            $productStorage = $this->getProductReadStorage();
+            if ($productStorage !== null) {
+                foreach ($this->productPreviewKeys($productStorage, $width, $webp) as $key) {
+                    if ($productStorage->has($key) && ($url = $productStorage->publicUrl($key)) !== null) {
+                        return $url;
+                    }
+                }
+                $legacy = Yii::$app->getModule('files')->getStorage();
+                $key = $legacy->previewKey(basename($this->productImageFilename()), (string)$this->content_type, $width, $webp);
+                if ($legacy->has($key) && ($url = $legacy->publicUrl($key)) !== null) {
+                    return $url;
+                }
+            }
             foreach ($this->getPreviewStorageKeys($width, $webp) as $key) {
                 if ($this->getStorage()->has($key)) {
                     $publicUrl = $this->getStorage()->publicUrl($key);
@@ -384,10 +489,27 @@ class File extends ActiveRecord
      * Delete files from disk
      */
 
+    /** Delete the relation while a durable cleanup request owns the storage operation. */
+    public function deleteRelationForDeferredCleanup(): bool
+    {
+        $transaction = static::getDb()->getTransaction();
+        if (!$this->isProductImage() || $transaction === null || !$transaction->isActive) {
+            throw new \RuntimeException('Deferred product image deletion requires an active transaction.');
+        }
+        $this->deferStorageDeletion = true;
+        try {
+            return $this->delete() === 1;
+        } finally {
+            $this->deferStorageDeletion = false;
+        }
+    }
+
     #[\Override]
     public function afterDelete()
     {
-        $this->deleteFiles();
+        if (!$this->deferStorageDeletion) {
+            $this->deleteFiles();
+        }
         parent::afterDelete();
     }
 
@@ -398,9 +520,21 @@ class File extends ActiveRecord
     public function deleteFiles()
     {
         if ($this->usesMinioStorage()) {
+            if ($this->isProductImage()) {
+                $basename = basename($this->productImageFilename());
+                $otherFiles = static::find()->where(['like', 'filename', $basename]);
+                if ($this->id !== null) {
+                    $otherFiles->andWhere(['<>', 'id', $this->id]);
+                }
+                $productImages = (new \yii\db\Query())->from('products')
+                    ->where(['like', new \yii\db\Expression('CAST([[images]] AS TEXT)'), $basename]);
+                if ($otherFiles->exists() || $productImages->exists(static::getDb())) {
+                    return;
+                }
+            }
             $storage = $this->getStorage();
             $storage->delete($this->getOriginalStorageKey());
-            $storage->deleteVariants($this->filename);
+            $storage->deleteVariants($this->productStorageSelected ? $this->productImageFilename() : $this->filename);
             return;
         }
 
@@ -529,6 +663,19 @@ class File extends ActiveRecord
     public function getPreviewWebPath(int $width = 0, bool $webp = false)
     {
         if ($this->usesMinioStorage()) {
+            $productStorage = $this->getProductReadStorage();
+            if ($productStorage !== null && $width > 0) {
+                foreach ($this->productPreviewKeys($productStorage, $width, $webp) as $key) {
+                    if ($productStorage->has($key) && ($url = $productStorage->publicUrl($key)) !== null) {
+                        return $url;
+                    }
+                }
+                $legacy = Yii::$app->getModule('files')->getStorage();
+                $key = $legacy->previewKey(basename($this->productImageFilename()), (string)$this->content_type, $width, $webp);
+                if ($legacy->has($key) && ($url = $legacy->publicUrl($key)) !== null) {
+                    return $url;
+                }
+            }
             $publicUrl = $this->getStorage()->publicUrl($this->getPreviewStorageKey($width, $webp));
             if ($publicUrl !== null) {
                 return $publicUrl;
@@ -704,11 +851,11 @@ class File extends ActiveRecord
         return Yii::$app->getModule('files')->storageDriver === 'minio';
     }
 
-    private function getMaterializedStoragePath(string $key, bool $checkExists = true): string
+    private function getMaterializedStoragePath(string $key, bool $checkExists = true, ?StorageInterface $readStorage = null, bool $productBucket = false): string
     {
         $module = Yii::$app->getModule('files');
         $extension = strtolower(pathinfo($key, PATHINFO_EXTENSION));
-        $cacheToken = $key . ':' . (string)$this->hash . ':' . (string)$this->size;
+        $cacheToken = $key . ':' . (string)$this->hash . ':' . (string)$this->size . ($productBucket ? ':product' : '');
         $filename = sha1($cacheToken) . ($extension !== '' ? '.' . $extension : '');
         $directory = rtrim($module->cacheFullPath, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'objects';
         $path = $directory . DIRECTORY_SEPARATOR . $filename;
@@ -718,7 +865,8 @@ class File extends ActiveRecord
         }
 
         try {
-            if ($checkExists && !$this->getStorage()->has($key)) {
+            $storage = $readStorage ?? $this->getStorage();
+            if ($checkExists && !$storage->has($key)) {
                 return $path;
             }
 
@@ -726,7 +874,7 @@ class File extends ActiveRecord
                 return $path;
             }
 
-            $temporaryPath = $this->getStorage()->getToLocalPath($key);
+            $temporaryPath = $storage->getToLocalPath($key);
             try {
                 if (!copy($temporaryPath, $path)) {
                     return $path;
@@ -839,7 +987,9 @@ class File extends ActiveRecord
 
         $module = \Yii::$app->getModule('files');
         /** @var \modules\files\storage\AbstractStorage $storage */
-        $storage = $this->getStorage();
+        $productStorage = $this->getProductReadStorage();
+        $storage = $productStorage ?? $this->getStorage();
+        $filename = $productStorage !== null ? $this->productImageFilename() : $this->filename;
         $originalWidth = 2500;
 
         $sourcePath = $this->getRootPath();
@@ -885,7 +1035,7 @@ class File extends ActiveRecord
             }
 
             if ($width < $originalWidth) {
-                $tmpPath = $storage->getTmpPath($this->filename);
+                $tmpPath = $storage->getTmpPath($filename);
                 $previewMethod = $storage instanceof \modules\files\storage\MinioStorage && str_starts_with((string)$this->hash, 'media-v1:')
                     ? 'generateImportPreview' : 'generatePreview';
                 $storage->$previewMethod(
@@ -895,7 +1045,7 @@ class File extends ActiveRecord
                         false,
                         'image/jpeg',
                         $this->shouldApplyPreviewWatermark($width, $originalWidth),
-                        $this->filename,
+                        $filename,
                         $this->getWatermarkPath()
                 );
                 $previewMethod = $storage instanceof \modules\files\storage\MinioStorage && str_starts_with((string)$this->hash, 'media-v1:')
@@ -936,7 +1086,9 @@ class File extends ActiveRecord
 
         $module = \Yii::$app->getModule('files');
         /** @var \modules\files\storage\AbstractStorage $storage */
-        $storage = $this->getStorage();
+        $productStorage = $this->getProductReadStorage();
+        $storage = $productStorage ?? $this->getStorage();
+        $filename = $productStorage !== null ? $this->productImageFilename() : $this->filename;
         $originalWidth = 2500;
 
         $sourcePath = $this->getRootPath();
@@ -953,7 +1105,7 @@ class File extends ActiveRecord
             $originalSize = getimagesize($sourcePath);
             $originalWidth = $originalSize[0];
         }
-        $tmpPath = $storage->getTmpPath($this->filename);
+        $tmpPath = $storage->getTmpPath($filename);
 
         foreach ($widths as $width) {
             $widthForGenerate = min($width, $originalWidth);
@@ -966,7 +1118,7 @@ class File extends ActiveRecord
                     true,
                     'image/webp',
                     $this->shouldApplyPreviewWatermark($widthForGenerate, $originalWidth),
-                    $this->filename,
+                    $filename,
                     $this->getWatermarkPath()
             );
         }
@@ -983,15 +1135,22 @@ class File extends ActiveRecord
 
     public function getPublicSrc($width, $webp)
     {
+        if ($this->getProductReadStorage() !== null) {
+            return $this->getHrefPreview((int)$width, (bool)$webp);
+        }
         $module = \Yii::$app->getModule('files');
         return $module->hostStatic . DIRECTORY_SEPARATOR . $this->getPreviewStorageKey($width, $webp);
     }
 
     public function getOriginalPublicUrl()
     {
+        $productStorage = $this->getProductReadStorage();
+        if ($productStorage !== null) {
+            $key = $productStorage->originalKey($this->productImageFilename(), '');
+            return $productStorage->publicUrl($key);
+        }
         $storage = $this->getStorage();
-        $originalKey =  $storage->originalKey(basename($this->filename), '');
-        return $storage->publicUrl($originalKey);
+        return $storage->publicUrl($storage->originalKey(basename($this->filename), ''));
     }
 
 

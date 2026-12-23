@@ -124,6 +124,26 @@ final class MinioStorage extends AbstractStorage implements StorageInterface
         }
     }
 
+    /** @return array{sourceHash: ?string}|null Metadata for a present original, or null when absent. */
+    public function productOriginalInfo(string $key): ?array
+    {
+        try {
+            $result = $this->client->headObject([
+                'Bucket' => $this->bucket,
+                'Key' => $this->normalizeKey($key),
+            ]);
+            $hash = $result['Metadata']['source-sha256'] ?? null;
+            return ['sourceHash' => is_string($hash) && preg_match('/\A[a-f0-9]{64}\z/', $hash) === 1 ? $hash : null];
+        } catch (S3Exception $exception) {
+            if ($exception->getStatusCode() === 404) {
+                return null;
+            }
+            throw new StorageException('Unable to read product original metadata.', 0, $exception);
+        } catch (Throwable $exception) {
+            throw new StorageException('Unable to read product original metadata.', 0, $exception);
+        }
+    }
+
     /** Source identity is independent of optimization and S3 multipart ETags. */
     public function sourceHash(string $key): ?string
     {
@@ -336,6 +356,57 @@ final class MinioStorage extends AbstractStorage implements StorageInterface
             }
         } catch (Throwable $exception) {
             throw new StorageException('Unable to delete MinIO variants.', 0, $exception);
+        }
+    }
+
+    /** Delete only direct numbered variants, retaining ambiguous shared preview prefixes. */
+    public function deleteProductImageVariants(string $filename, bool $deletePathStem, bool $deleteBasename): void
+    {
+        $normalized = $this->normalizeKey($filename);
+        $prefixes = ['previews/' . $normalized . '/'];
+        if ($deletePathStem) {
+            $prefixes[] = 'previews/' . $this->filenameWithoutExtension($normalized) . '/';
+        }
+        if ($deleteBasename) {
+            $basename = basename($normalized);
+            $prefixes[] = 'previews/' . $basename . '/';
+            $prefixes[] = 'previews/' . $this->filenameWithoutExtension($basename) . '/';
+        }
+        try {
+            foreach (array_unique($prefixes) as $prefix) {
+                $continuation = null;
+                do {
+                    $params = ['Bucket' => $this->bucket, 'Prefix' => $prefix];
+                    if ($continuation !== null) {
+                        $params['ContinuationToken'] = $continuation;
+                    }
+                    $page = $this->client->listObjectsV2($params);
+                    $keys = [];
+                    foreach ($page['Contents'] ?? [] as $object) {
+                        $key = (string)($object['Key'] ?? '');
+                        $suffix = substr($key, strlen($prefix));
+                        if (str_starts_with($key, $prefix)
+                            && preg_match('/\A[1-9][0-9]*\.(?:webp|jpe?g|png|gif|avif)\z/i', $suffix) === 1) {
+                            $keys[] = ['Key' => $key];
+                        }
+                    }
+                    if ($keys !== []) {
+                        $result = $this->client->deleteObjects([
+                            'Bucket' => $this->bucket,
+                            'Delete' => ['Objects' => $keys, 'Quiet' => true],
+                        ]);
+                        if (!empty($result['Errors'])) {
+                            throw new StorageException('MinIO rejected product preview deletions.');
+                        }
+                    }
+                    $continuation = !empty($page['IsTruncated']) ? (string)($page['NextContinuationToken'] ?? '') : null;
+                    if ($continuation === '') {
+                        throw new StorageException('MinIO omitted the continuation token for product previews.');
+                    }
+                } while ($continuation !== null);
+            }
+        } catch (Throwable $exception) {
+            throw new StorageException('Unable to delete product image variants.', 0, $exception);
         }
     }
 

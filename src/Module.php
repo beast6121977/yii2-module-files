@@ -77,12 +77,14 @@ class Module extends \yii\base\Module
      * @var StorageInterface|null
      */
     private $storageAdapter = null;
+    private ?StorageInterface $productStorageAdapter = null;
     public ?string $watermark;
     public bool $apply_watermark = false;
 
     /**
      * @inheritdoc
      */
+    #[\Override]
     public function init()
     {
         $this->registerTranslations();
@@ -127,6 +129,31 @@ class Module extends \yii\base\Module
             $this->minio['bucket'],
             $this->cacheFullPath . DIRECTORY_SEPARATOR . 'minio-temp',
             (string)($this->minio['cdnUrl'] ?? '')
+        );
+    }
+
+    public function getProductStorage(): StorageInterface
+    {
+        $bucket = $this->minio['productsBucket'] ?? null;
+        if ($this->storageDriver !== 'minio' || !is_string($bucket) || $bucket === '' || $bucket === ($this->minio['bucket'] ?? null)) {
+            return $this->getStorage();
+        }
+        if ($this->productStorageAdapter !== null) {
+            return $this->productStorageAdapter;
+        }
+        foreach (['endpoint', 'accessKey', 'secretKey', 'region'] as $required) {
+            if (empty($this->minio[$required]) || !is_string($this->minio[$required])) {
+                throw new InvalidConfigException('Missing files MinIO configuration: ' . $required);
+            }
+        }
+        $client = new S3Client([
+            'version' => 'latest', 'region' => $this->minio['region'], 'endpoint' => $this->minio['endpoint'],
+            'use_path_style_endpoint' => (bool)($this->minio['pathStyleEndpoint'] ?? true),
+            'credentials' => ['key' => $this->minio['accessKey'], 'secret' => $this->minio['secretKey']],
+        ]);
+        return $this->productStorageAdapter = new MinioStorage(
+            $client, $bucket, $this->cacheFullPath . DIRECTORY_SEPARATOR . 'minio-temp',
+            (string)($this->minio['productsCdnUrl'] ?? '/product')
         );
     }
 
